@@ -1,9 +1,13 @@
 // Sign-ins and installs for the AI tools, run where the tools run and shown in the app.
-// Sign-in programs want a terminal, so they get a pseudo-terminal (`script`); what they print
-// (a link and a code, usually) streams to the screen, and a line typed there goes back in.
+// Sign-in programs want a terminal, so they get a pseudo-terminal; what they print (a link and a
+// code, usually) streams to the screen, and a line typed there goes back in. Every sign-in here
+// works without a browser on this machine: the person opens the link wherever they are.
 import spawn from "cross-spawn";
 import type { ChildProcess } from "node:child_process";
-import { agentByID, toolEnv } from "./agents";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { agentByID, agentStatus, toolEnv } from "./agents";
 import { uuid } from "./util";
 
 const INSTALL: Record<string, string> = {
@@ -13,6 +17,7 @@ const INSTALL: Record<string, string> = {
   grok: "npm install -g @xai-official/grok",
   copilot: "npm install -g @github/copilot",
   opencode: "npm install -g opencode-ai",
+  cursor: "curl https://cursor.com/install -fsS | bash",
 };
 
 const SIGN_IN: Record<string, string> = {
@@ -23,7 +28,31 @@ const SIGN_IN: Record<string, string> = {
   kiro: "kiro-cli login",
   gemini: "gemini",
   copilot: "copilot",
+  cursor: "cursor-agent login",
 };
+
+/** What each sign-in needs so it prints a link instead of trying to open a browser here. */
+const SIGN_IN_ENV: Record<string, Record<string, string>> = {
+  gemini: { NO_BROWSER: "true" },
+  cursor: { NO_OPEN_BROWSER: "1" },
+};
+
+/** Gemini asks whether to trust the folder and which sign-in to use before it shows a link;
+ *  answer both in its settings unless they're already set. The folder check is only turned off
+ *  on the server, which runs Gemini in its own project copies. */
+function prepareGemini(): void {
+  const file = path.join(os.homedir(), ".gemini", "settings.json");
+  let settings: any = {};
+  try {
+    settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  settings.security ??= {};
+  settings.security.auth ??= {};
+  settings.security.auth.selectedType ??= "oauth-personal";
+  if (process.env.WOLF_WEB === "1") settings.security.folderTrust ??= { enabled: false };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(settings, null, 2));
+}
 
 export const canInstall = (id: string) => id in INSTALL;
 export const canSignIn = (id: string) => id in SIGN_IN;
@@ -33,7 +62,7 @@ export const canSignIn = (id: string) => id in SIGN_IN;
 const PTY = `
 import fcntl, os, pty, select, signal, struct, subprocess, sys, termios
 m, s = pty.openpty()
-fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 110, 0, 0))
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 400, 0, 0))
 p = subprocess.Popen(["sh", "-c", sys.argv[1]], stdin=s, stdout=s, stderr=s, start_new_session=True)
 os.close(s)
 signal.signal(signal.SIGTERM, lambda *_: (p.terminate(), sys.exit(143)))
@@ -62,7 +91,7 @@ sys.exit(p.wait())
 // Colors, cursor moves and the like; the screen shows plain text.
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[=>78]|\r(?!\n)/g;
 
-interface Run { id: string; title: string; child: ChildProcess; output: string; done: boolean; code: number | null }
+interface Run { id: string; title: string; child: ChildProcess; output: string; done: boolean; code: number | null; signedIn?: boolean; watch?: NodeJS.Timeout }
 
 export class Terminals {
   private runs = new Map<string, Run>();
@@ -74,10 +103,13 @@ export class Terminals {
     const command = kind === "install" ? INSTALL[agentID] : SIGN_IN[agentID];
     if (!agent || !command) throw new Error(`Wolf Leader can't ${kind === "install" ? "install" : "sign in to"} that tool from here.`);
     for (const run of this.runs.values()) if (!run.done) run.child.kill();
+    const signIn = kind !== "install";
+    if (signIn && agentID === "gemini") prepareGemini();
     const id = uuid();
-    const title = `${kind === "install" ? "Installing" : "Signing in to"} ${agent.name}`;
+    const title = `${signIn ? "Signing in to" : "Installing"} ${agent.name}`;
     // A pseudo-terminal, so sign-in programs show their prompts instead of refusing to run.
-    const child = spawn("python3", ["-u", "-c", PTY, command], { env: { ...toolEnv(), TERM: "dumb", NO_COLOR: "1", COLUMNS: "120", BROWSER: "echo" }, stdio: ["pipe", "pipe", "pipe"] });
+    const env = { ...toolEnv(), TERM: "dumb", NO_COLOR: "1", COLUMNS: "400", BROWSER: "echo", ...(signIn ? SIGN_IN_ENV[agentID] : {}) };
+    const child = spawn("python3", ["-u", "-c", PTY, command], { env, cwd: os.homedir(), stdio: ["pipe", "pipe", "pipe"] });
     const run: Run = { id, title, child, output: `$ ${command}\n`, done: false, code: null };
     this.runs.set(id, run);
     const add = (chunk: Buffer | string) => {
@@ -89,11 +121,29 @@ export class Terminals {
     child.stderr!.on("data", add);
     child.on("error", (error: Error) => add(`\n${error.message}\n`));
     child.on("close", (code: number | null) => {
+      if (run.watch) clearInterval(run.watch);
       run.done = true;
-      run.code = code;
-      run.output += code === 0 ? "\n✓ Done.\n" : `\nStopped (exit ${code}).\n`;
-      this.emit(id, { output: run.output, done: true, code });
+      run.code = run.signedIn ? 0 : code;
+      run.output += run.signedIn ? "\n✓ Signed in.\n" : code === 0 ? "\n✓ Done.\n" : `\nStopped (exit ${code}).\n`;
+      this.emit(id, { output: run.output, done: true, code: run.code, signedIn: !!run.signedIn });
     });
+    // Some tools (Gemini) go on into a chat after signing in; stop them once the sign-in is saved.
+    if (signIn) agentStatus(agentID).then((before) => {
+      if (before.signedIn === true || run.done) return;
+      let checking = false;
+      run.watch = setInterval(async () => {
+        if (checking || run.done) return;
+        checking = true;
+        try {
+          if ((await agentStatus(agentID)).signedIn === true) {
+            run.signedIn = true;
+            clearInterval(run.watch);
+            setTimeout(() => { if (!run.done) child.kill(); }, 1500);
+          }
+        } catch {}
+        checking = false;
+      }, 3000);
+    }).catch(() => {});
     return { id, title };
   }
 

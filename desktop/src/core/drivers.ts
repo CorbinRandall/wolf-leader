@@ -493,7 +493,23 @@ export class AcpDriver implements AgentDriver {
       }
     }
     if (this.sessionID) this.o.emit({ type: "note", text: `${this.o.name} can't reopen the old session, so this continues in a new one.` });
-    const result = await peer.request("session/new", { cwd: this.o.cwd, mcpServers: servers });
+    const fresh = () => peer.request("session/new", { cwd: this.o.cwd, mcpServers: servers });
+    let result: any;
+    try {
+      result = await fresh();
+    } catch (error: any) {
+      // Some tools (Cursor, Gemini) keep their own sign-in but want to be told to use it.
+      const methods: any[] = hello?.authMethods ?? [];
+      if (!/auth/i.test(String(error?.message ?? error)) || !methods.length) throw error;
+      for (const method of methods) {
+        try {
+          await peer.request("authenticate", { methodId: method.id }, 30_000);
+          result = await fresh();
+          break;
+        } catch {}
+      }
+      if (!result) throw new Error(`${this.o.name} isn't signed in. Sign in under Settings › AI tools, then try again.`);
+    }
     if (!result?.sessionId) throw new Error(`${this.o.name} didn't start a session.`);
     this.sessionID = result.sessionId;
     this.o.emit({ type: "session", id: result.sessionId });

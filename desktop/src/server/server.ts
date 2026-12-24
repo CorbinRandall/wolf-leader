@@ -19,6 +19,8 @@ import { Store } from "../core/store";
 const PORT = Number(process.env.WOLF_WEB_PORT || 6977);
 const HOST = process.env.WOLF_WEB_HOST || "127.0.0.1";
 const HOME = process.env.WOLF_LEADER_HOME || path.join(os.homedir(), ".wolf-leader-web");
+// Tells the core it runs headless on a server, where nobody answers a tool's prompts in a terminal.
+process.env.WOLF_WEB = "1";
 const USERS = (process.env.WOLF_WEB_USERS || "").split(",").map((u) => u.trim().toLowerCase()).filter(Boolean);
 const FALLBACK = (process.env.WOLF_WEB_FALLBACK || "").trim();
 const DIST = path.resolve(__dirname);

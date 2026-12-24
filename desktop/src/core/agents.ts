@@ -27,6 +27,8 @@ export const AGENTS: AgentKind[] = [
     installHint: "Install the Gemini CLI (npm i -g @google/gemini-cli), then run `gemini` once to sign in." },
   { id: "grok", name: "Grok", company: "xAI", binary: "grok", args: ["--permission-mode", "default", "agent", "stdio"], proto: "acp",
     installHint: "Install the Grok CLI, then sign in." },
+  { id: "cursor", name: "Cursor", company: "Anysphere", binary: "cursor-agent", args: ["acp"], proto: "acp",
+    installHint: "Install the Cursor CLI (curl https://cursor.com/install -fsS | bash), then run `cursor-agent login`." },
   { id: "opencode", name: "OpenCode", company: "SST", binary: "opencode", args: ["acp"], proto: "acp",
     installHint: "Install OpenCode, then run `opencode auth login`." },
   { id: "kiro", name: "Kiro", company: "Amazon", binary: "kiro-cli", args: ["acp", "--agent-engine=v3", "--auth-method=cli"], proto: "acp",
@@ -130,10 +132,21 @@ export async function agentStatus(id: string): Promise<{ signedIn: boolean | nul
     const reply = await run(executable, ["login", "status"]);
     return { signedIn: reply.code === 0, detail: oneLineText(reply.output) || (reply.code === 0 ? "Signed in." : "Sign in needed.") };
   }
-  if (id === "gemini" && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) return { signedIn: true, detail: "Uses a Gemini API key." };
+  if (id === "gemini") {
+    if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY) return { signedIn: true, detail: "Uses a Gemini API key." };
+    const signed = fs.existsSync(path.join(os.homedir(), ".gemini", "oauth_creds.json"));
+    return { signedIn: signed, detail: signed ? "Signed in with Google." : "Sign in needed." };
+  }
+  if (id === "cursor") {
+    if (process.env.CURSOR_API_KEY) return { signedIn: true, detail: "Uses a Cursor API key." };
+    const reply = await run(executable, ["status"]);
+    const text = oneLineText(reply.output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""));
+    const out = /not (logged|signed) in/i.test(text);
+    return { signedIn: !out && /logged in|signed in|@/i.test(text), detail: text || (out ? "Sign in needed." : "Found.") };
+  }
   if (id === "grok") {
     const signed = fs.existsSync(path.join(os.homedir(), ".grok", "auth.json")) || !!process.env.XAI_API_KEY;
-    return { signedIn: signed ? true : null, detail: signed ? "Signed in." : "Sign in if chats ask for it." };
+    return { signedIn: signed, detail: signed ? "Signed in." : "Sign in needed." };
   }
   return { signedIn: null, detail: "Found." };
 }

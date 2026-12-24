@@ -291,3 +291,13 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; }
   .h-project { font-size: 22px; }
 }
 .column .bar { flex-wrap: wrap; row-gap: 6px; }
+
+/* Sign-in sheet */
+.row.between { justify-content: space-between; align-items: center; max-width: none; }
+.row.between h3 { margin: 0; }
+.signin-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin: 12px 0; }
+.btn.big { padding: 10px 18px; font-size: 15px; text-decoration: none; }
+.signin-code { display: inline-flex; align-items: center; gap: 10px; font: 600 22px/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: .06em; user-select: text; }
+.term-details { margin-top: 12px; }
+.term-details summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; }
+.sheet-body.wide { overflow-y: auto; }

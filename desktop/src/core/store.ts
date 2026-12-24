@@ -79,10 +79,10 @@ You have the wolf-leader tools: Wolf Leader is the user's memory across every AI
 Wolf Leader saves this chat and files it in its project on its own: never save the chat, howl, or create or switch projects.
 </wolf_leader_tools>`;
 
-const KEY_NAMES = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"];
+const KEY_NAMES = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "CURSOR_API_KEY"];
 const KEY_LABELS: Record<string, string> = {
   ANTHROPIC_API_KEY: "Anthropic API key (Claude)", OPENAI_API_KEY: "OpenAI API key (Codex)",
-  GEMINI_API_KEY: "Gemini API key", XAI_API_KEY: "xAI API key (Grok)",
+  GEMINI_API_KEY: "Gemini API key", XAI_API_KEY: "xAI API key (Grok)", CURSOR_API_KEY: "Cursor API key",
 };
 
 const MEMORY_ORDER = ["goal", "constraint", "decision", "active_work", "problem", "caveat", "note"];

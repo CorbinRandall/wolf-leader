@@ -2,7 +2,7 @@
 // sign in, API keys), Sidebar and About. On the server the AI tools run there, so installing and
 // signing in happen in a small terminal shown right here.
 import { useEffect, useRef, useState } from "react";
-import { call, copy, errorText, Group, hub, isWeb, Line, useLocal } from "./kit";
+import { call, copy, errorText, Group, hub, isWeb, Line, Sheet, useLocal } from "./kit";
 import type { Ctx } from "./state";
 
 export const THEMES: [string, string, string][] = [
@@ -222,37 +222,71 @@ function KeyRow({ k, saved }: { k: any; saved: (keys: any[]) => void }) {
   );
 }
 
-function Terminal({ term, close }: { term: { id: string; title: string }; close: () => void }) {
+/** What to do on the sign-in page, per tool: some give a code to paste back, some show a code to enter there. */
+const SIGN_IN_HINT: Record<string, string> = {
+  claude: "Sign in on the page that opens. It then shows a code: copy it, paste it below and press Enter.",
+  gemini: "Choose your Google account on the page that opens. It then shows a code: copy it, paste it below and press Enter.",
+  codex: "Sign in on the page that opens and enter the code shown here. If ChatGPT says device codes are off, turn on \"device code login\" in ChatGPT › Settings › Security, or use an OpenAI API key below.",
+  grok: "Sign in on the page that opens and confirm the code shown here.",
+  cursor: "Sign in on the page that opens. This closes by itself once Cursor has the sign-in.",
+};
+
+/** Tools whose sign-in finishes on the page itself, with nothing to paste back. */
+const APPROVE_ONLY = ["codex", "grok", "cursor"];
+
+function Terminal({ term, close }: { term: { id: string; title: string; agentID?: string }; close: () => void }) {
   const [output, setOutput] = useState("");
-  const [done, setDone] = useState<{ code: number | null } | null>(null);
+  const [done, setDone] = useState<{ code: number | null; signedIn?: boolean } | null>(null);
   const [line, setLine] = useState("");
+  const [copied, setCopied] = useState(false);
   const box = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const off = window.wolf.on("term", (p) => {
       if (p.id !== term.id) return;
       if (typeof p.output === "string") setOutput(p.output);
-      if (p.done) setDone({ code: p.code ?? null });
+      if (p.done) setDone({ code: p.code ?? null, signedIn: !!p.signedIn });
     });
     call("term.get", term.id).then((p) => { if (p) { setOutput(p.output ?? ""); if (p.done) setDone({ code: p.code ?? null }); } }).catch(() => {});
     return off;
   }, [term.id]);
   useEffect(() => { box.current?.scrollTo(0, box.current.scrollHeight); }, [output]);
-  const links = [...new Set(output.match(/https?:\/\/[^\s"'<>)]+/g) ?? [])].slice(-3);
-  const send = () => { call("term.input", term.id, line); setLine(""); };
+  useEffect(() => { if (done?.signedIn) { const t = setTimeout(close, 1800); return () => clearTimeout(t); } }, [done?.signedIn]);
+  const signIn = term.title.startsWith("Signing in");
+  const link = (output.match(/https?:\/\/[^\s"'<>)]+/g) ?? []).map((l) => l.replace(/[.,;]+$/, "")).pop();
+  const code = signIn ? output.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b/g)?.pop() : undefined;
+  const send = () => { if (!line.trim()) return; call("term.input", term.id, line.trim()); setLine(""); };
+  const ok = done && (done.signedIn || done.code === 0);
   return (
-    <Group title={term.title} subtitle={done ? (done.code === 0 ? "Finished." : `Stopped (code ${done.code ?? "?"}).`) : "Running. Follow what it asks; type replies below."} icon="›_">
-      <pre className="terminal" ref={box}>{output || "Starting…"}</pre>
-      {links.length ? <div className="row wrap">{links.map((l) => <a key={l} className="btn" href={l} target="_blank" rel="noreferrer">Open {l.replace(/^https?:\/\//, "").slice(0, 40)}</a>)}</div> : null}
-      <div className="row">
-        <input className="field grow mono" value={line} disabled={!!done} onChange={(e) => setLine(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") send(); }} placeholder="Type a reply (a code, a choice) and press Enter" />
-        <button className="btn" disabled={!!done} onClick={send}>Send</button>
-        {([["↑", "\x1b[A"], ["↓", "\x1b[B"], ["Enter", "\r"], ["Esc", "\x1b"]] as [string, string][]).map(([label, key]) => (
-          <button key={label} className="btn" disabled={!!done} title={`Press ${label}`} onClick={() => call("term.input", term.id, key, true)}>{label}</button>
-        ))}
-        {!done ? <button className="btn" onClick={() => call("term.stop", term.id)}>Stop</button> : null}
-        <button className="btn" onClick={close}>{done ? "Close" : "Hide"}</button>
-      </div>
-    </Group>
+    <Sheet wide close={close}>
+      <div className="row between"><h3>{term.title}</h3><button className="btn" onClick={close}>{done ? "Close" : "Hide"}</button></div>
+      <p className="muted">{ok ? (done!.signedIn ? "Signed in. Chats with this tool are ready." : "Finished.")
+        : done ? `It stopped (code ${done.code ?? "?"}). Read what it said below, then try again.`
+        : signIn ? (SIGN_IN_HINT[term.agentID ?? ""] ?? "Follow what it asks below.") : "Installing on the server. This can take a minute."}</p>
+      {signIn && !done ? (
+        <div className="signin-steps">
+          {link ? <a className="btn primary big" href={link} target="_blank" rel="noreferrer">Open the sign-in page ↗</a> : <span className="muted">Waiting for the sign-in link…</span>}
+          {code ? <span className="signin-code">{code} <button className="btn" onClick={() => { navigator.clipboard?.writeText(code); setCopied(true); }}>{copied ? "Copied" : "Copy"}</button></span> : null}
+        </div>
+      ) : null}
+      {signIn && !done && !APPROVE_ONLY.includes(term.agentID ?? "") ? (
+        <div className="row">
+          <input className="field grow mono" value={line} autoFocus onChange={(e) => setLine(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") send(); }} placeholder="Paste the code from the sign-in page and press Enter" />
+          <button className="btn" disabled={!line.trim()} onClick={send}>Send</button>
+        </div>
+      ) : null}
+      <details className="term-details" open={!signIn || (!!done && !ok)}>
+        <summary>What it printed</summary>
+        <pre className="terminal" ref={box}>{output || "Starting…"}</pre>
+        {!done ? (
+          <div className="row wrap">
+            {([["↑", "\x1b[A"], ["↓", "\x1b[B"], ["Enter", "\r"], ["Esc", "\x1b"]] as [string, string][]).map(([label, key]) => (
+              <button key={label} className="btn" title={`Press ${label}`} onClick={() => call("term.input", term.id, key, true)}>{label}</button>
+            ))}
+            <button className="btn" onClick={() => call("term.stop", term.id)}>Stop</button>
+          </div>
+        ) : null}
+      </details>
+    </Sheet>
   );
 }
 

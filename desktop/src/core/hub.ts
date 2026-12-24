@@ -11,7 +11,8 @@ export class Hub {
   private mcpSession: string | null = null;
   private mcpChain: Promise<any> = Promise.resolve();
 
-  constructor(public baseURL: string) {
+  /** mcpOverride: the MCP address when it isn't the hub's port + 1 (a server set up behind a proxy). */
+  constructor(public baseURL: string, private mcpOverride: string | null = null) {
     this.baseURL = baseURL.trim().replace(/\/+$/, "");
   }
 
@@ -25,6 +26,7 @@ export class Hub {
   }
 
   mcpURL(): string {
+    if (this.mcpOverride) return this.mcpOverride;
     try {
       const u = new URL(this.baseURL);
       u.port = String((Number(u.port) || 6971) + 1);
@@ -73,6 +75,17 @@ export class Hub {
     try {
       await this.get("/health", 4000);
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Does the MCP address answer an MCP hello? */
+  async mcpHealthy(): Promise<boolean> {
+    try {
+      const reply = await this.mcpPost({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+        protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "wolf-leader-app", version: "3" } } }, null);
+      return reply.status < 400;
     } catch {
       return false;
     }

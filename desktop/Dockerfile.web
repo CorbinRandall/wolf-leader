@@ -1,0 +1,36 @@
+# Wolf Leader in a browser: the app's screens and core, run on the server next to the hub.
+# The AI tools (Claude, Codex, Gemini, Grok) are installed here and run here; each one is signed
+# in once from Settings > AI tools, and the sign-in is kept in /data.
+#
+#   docker build -f desktop/Dockerfile.web -t wolfleader-web desktop
+#
+# Mount /data (sign-ins, chats, project copies) and give it WOLF_HUB_URL. See src/server/server.ts.
+
+FROM node:22-bookworm-slim AS build
+WORKDIR /src
+COPY package.json package-lock.json ./
+RUN ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts
+COPY build.mjs ./
+COPY src ./src
+RUN node build.mjs
+
+FROM node:22-bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ripgrep python3 ca-certificates curl openssh-client less procps \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli @xai-official/grok \
+ && npm cache clean --force
+WORKDIR /app
+COPY package.json ./
+COPY --from=build /src/dist ./dist
+# Tools installed or updated from the app land in /data, so they outlive a rebuild.
+ENV HOME=/data \
+    WOLF_LEADER_HOME=/data \
+    NPM_CONFIG_PREFIX=/data/npm-global \
+    PATH=/data/npm-global/bin:/data/.local/bin:$PATH \
+    WOLF_WEB_HOST=0.0.0.0 \
+    WOLF_WEB_PORT=6977 \
+    IS_SANDBOX=1
+EXPOSE 6977
+HEALTHCHECK --interval=30s --timeout=5s CMD curl -fs http://127.0.0.1:6977/app/health || exit 1
+CMD ["sh", "-c", "git config --global --get safe.directory >/dev/null || git config --global --add safe.directory '*'; git config --global user.name >/dev/null || git config --global user.name 'Wolf Leader'; git config --global user.email >/dev/null || git config --global user.email 'wolf-leader@localhost'; exec node dist/server.js"]

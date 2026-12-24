@@ -37,6 +37,7 @@ Settings › AI tools in the browser to sign in to each AI tool once, on the ser
 |---|---|
 | `WOLF_HUB_URL` / `WOLF_MCP_URL` | The hub as the server reaches it. MCP defaults to the hub's port + 1. |
 | `WOLF_WEB_USERS` | Tailscale logins allowed in, comma separated. Empty lets in anyone who can reach it. |
+| `WOLF_WEB_FALLBACK` | Where everyone else who opens `/` is sent (e.g. `/classic`, the hub's own page). |
 | `WOLF_PERSON` | Whose profile chats start with, until it's changed in Settings. |
 | `WOLF_GIT_WORKSPACES` | `1` (default): each project's chats work in a clone of its hub repo, committed and pushed after every turn. |
 | `WOLF_DEVICE_NAME` | How chats from the server are labelled. |

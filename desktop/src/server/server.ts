@@ -5,6 +5,7 @@
 //   WOLF_MCP_URL      the hub's MCP address, if it isn't the hub's port + 1
 //   WOLF_LEADER_HOME  where chats, settings and project copies live (default ~/.wolf-leader-web)
 //   WOLF_WEB_USERS    Tailscale logins allowed in (comma separated); empty lets anyone who can reach it
+//   WOLF_WEB_FALLBACK where to send everyone else who opens / (e.g. the hub's own page); otherwise 403
 //   WOLF_WEB_PORT / WOLF_WEB_HOST   where to listen (default 127.0.0.1:6977)
 //   WOLF_PERSON       whose profile chats start with, until it's changed in Settings
 import crypto from "node:crypto";
@@ -19,6 +20,7 @@ const PORT = Number(process.env.WOLF_WEB_PORT || 6977);
 const HOST = process.env.WOLF_WEB_HOST || "127.0.0.1";
 const HOME = process.env.WOLF_LEADER_HOME || path.join(os.homedir(), ".wolf-leader-web");
 const USERS = (process.env.WOLF_WEB_USERS || "").split(",").map((u) => u.trim().toLowerCase()).filter(Boolean);
+const FALLBACK = (process.env.WOLF_WEB_FALLBACK || "").trim();
 const DIST = path.resolve(__dirname);
 const UPLOADS = path.join(HOME, "uploads");
 const MAX_UPLOAD = 60 * 1024 * 1024;
@@ -129,8 +131,14 @@ function page(): string {
 // ---------------------------------------------------------------- server
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://localhost");
+  if (url.pathname === "/app/health") return json(res, 200, { ok: true, version, hub: await store.hub.healthy() });
   const who = allowed(req);
   if (who === null) {
+    if (FALLBACK && req.method === "GET" && url.pathname === "/") {
+      res.writeHead(302, { Location: FALLBACK + url.search });
+      res.end();
+      return;
+    }
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Wolf Leader: this address is only for the server's owner. Ask them to add your Tailscale login to WOLF_WEB_USERS.");
     return;
@@ -138,7 +146,6 @@ const server = http.createServer(async (req, res) => {
   // State-changing requests come only from the app's own page (no other site can set this header).
   const fromApp = req.headers["x-wolf"] === "1";
   try {
-    if (url.pathname === "/app/health") return json(res, 200, { ok: true, version, hub: await store.hub.healthy() });
 
     if (url.pathname === "/app/events") {
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });

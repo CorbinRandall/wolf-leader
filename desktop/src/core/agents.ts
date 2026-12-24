@@ -1,5 +1,6 @@
 // The AI tools Wolf Leader can run, and how to find them on this computer.
 // The list follows the Mac app's (which follows the agents t3code supports).
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -61,6 +62,9 @@ export function searchDirs(): string[] {
       for (const v of fs.readdirSync(nvm).sort().reverse()) dirs.push(`${nvm}/${v}/bin`);
     } catch {}
   }
+  // Where `npm install -g` puts tools when the prefix is moved (the server keeps it in its data folder).
+  const prefix = process.env.NPM_CONFIG_PREFIX || process.env.npm_config_prefix;
+  if (prefix) dirs.unshift(path.join(prefix, process.platform === "win32" ? "" : "bin"));
   const inherited = (process.env.PATH || "").split(path.delimiter);
   const seen = new Set<string>();
   return [...dirs, ...inherited].filter((d) => d && !seen.has(d) && seen.add(d));
@@ -89,8 +93,75 @@ export function toolEnv(): NodeJS.ProcessEnv {
 
 export interface FoundAgent extends AgentKind {
   found: boolean;
+  path?: string | null;
 }
 
 export function scanAgents(): FoundAgent[] {
-  return AGENTS.map((a) => ({ ...a, found: findTool(a.binary) !== null }));
+  return AGENTS.map((a) => {
+    const found = findTool(a.binary);
+    return { ...a, found: found !== null, path: found };
+  });
+}
+
+function run(executable: string, args: string[], timeoutMs = 15_000): Promise<{ code: number; output: string }> {
+  return new Promise((resolve) => {
+    execFile(executable, args, { env: toolEnv(), timeout: timeoutMs, maxBuffer: 1 << 20 }, (error: any, stdout, stderr) => {
+      resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, output: `${stdout}${stderr}` });
+    });
+  });
+}
+
+/** Is this tool signed in where it runs? null when the tool can't say. */
+export async function agentStatus(id: string): Promise<{ signedIn: boolean | null; detail: string }> {
+  const agent = agentByID(id);
+  const executable = agent ? findTool(agent.binary) : null;
+  if (!agent || !executable) return { signedIn: false, detail: "Not installed." };
+  if (id === "claude") {
+    const reply = await run(executable, ["auth", "status"]);
+    try {
+      const status = JSON.parse(reply.output.slice(reply.output.indexOf("{")));
+      if (process.env.ANTHROPIC_API_KEY) return { signedIn: true, detail: "Uses an Anthropic API key." };
+      return { signedIn: !!status.loggedIn, detail: status.loggedIn ? `Signed in${status.email ? ` as ${status.email}` : ""}.` : "Sign in needed." };
+    } catch {
+      return { signedIn: null, detail: oneLineText(reply.output) };
+    }
+  }
+  if (id === "codex") {
+    const reply = await run(executable, ["login", "status"]);
+    return { signedIn: reply.code === 0, detail: oneLineText(reply.output) || (reply.code === 0 ? "Signed in." : "Sign in needed.") };
+  }
+  if (id === "gemini" && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)) return { signedIn: true, detail: "Uses a Gemini API key." };
+  if (id === "grok") {
+    const signed = fs.existsSync(path.join(os.homedir(), ".grok", "auth.json")) || !!process.env.XAI_API_KEY;
+    return { signedIn: signed ? true : null, detail: signed ? "Signed in." : "Sign in if chats ask for it." };
+  }
+  return { signedIn: null, detail: "Found." };
+}
+
+const oneLineText = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 200);
+
+let codexCache: { at: number; models: any[] } | null = null;
+/** The models this Codex account offers, each with the efforts it supports (from `codex app-server`). */
+export async function codexModels(stateDir: string): Promise<any[]> {
+  if (codexCache && Date.now() - codexCache.at < 10 * 60_000) return codexCache.models;
+  const executable = findTool("codex");
+  if (!executable) return [];
+  const { JSONLines, JSONRPCPeer } = await import("./process");
+  const peer = new JSONRPCPeer(new JSONLines(executable, ["app-server"], stateDir), false);
+  try {
+    await peer.request("initialize", { clientInfo: { name: "wolf-leader", title: "Wolf Leader", version: "3" } }, 20_000);
+    peer.notify("initialized");
+    const listed = await peer.request("model/list", {}, 20_000);
+    const rows: any[] = listed?.data ?? listed?.models ?? [];
+    const models = rows.filter((r) => !r?.hidden).map((r) => ({
+      id: r.id ?? r.model, label: r.displayName ?? r.display_name ?? r.id ?? r.model, isDefault: !!r.isDefault,
+      efforts: (r.supportedReasoningEfforts ?? []).map((e: any) => (typeof e === "string" ? e : e?.reasoningEffort ?? e?.effort)).filter(Boolean),
+    })).filter((m) => m.id);
+    codexCache = { at: Date.now(), models };
+    return models;
+  } catch {
+    return [];
+  } finally {
+    peer.process.stop();
+  }
 }

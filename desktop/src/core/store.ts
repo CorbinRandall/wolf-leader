@@ -7,6 +7,7 @@ import path from "node:path";
 import { agentByID, findTool, scanAgents, type FoundAgent } from "./agents";
 import { makeDriver, type AgentDriver, type AgentEvent, type PermissionMode } from "./drivers";
 import { Hub } from "./hub";
+import { prepare, sync } from "./workspace";
 import { isoMs, nowApple, oneLine, safeSlug, uuid, APPLE_EPOCH } from "./util";
 
 export interface ChatItem {
@@ -42,6 +43,17 @@ export interface ChatRecord {
   screenControlDevice?: string;
 }
 
+export interface StoreOptions {
+  /** A hub address the host fixes (the web server talks to the hub next to it). */
+  hubURL?: string;
+  mcpURL?: string;
+  deviceName?: string;
+  /** Keep each project's files in a git copy of the hub's store, synced every turn (the server). */
+  gitWorkspaces?: boolean;
+}
+
+export type SaveState = { state: "idle" | "saving" | "saved" | "failed"; at?: number; error?: string };
+
 export interface Config {
   hubURL: string;
   deviceName: string;
@@ -67,6 +79,12 @@ You have the wolf-leader tools: Wolf Leader is the user's memory across every AI
 Wolf Leader saves this chat and files it in its project on its own: never save the chat, howl, or create or switch projects.
 </wolf_leader_tools>`;
 
+const KEY_NAMES = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"];
+const KEY_LABELS: Record<string, string> = {
+  ANTHROPIC_API_KEY: "Anthropic API key (Claude)", OPENAI_API_KEY: "OpenAI API key (Codex)",
+  GEMINI_API_KEY: "Gemini API key", XAI_API_KEY: "xAI API key (Grok)",
+};
+
 const MEMORY_ORDER = ["goal", "constraint", "decision", "active_work", "problem", "caveat", "note"];
 const clip = (text: string, limit: number) => (text.length > limit ? text.slice(0, limit) + "\n…" : text);
 
@@ -74,6 +92,8 @@ const clip = (text: string, limit: number) => (text.length > limit ? text.slice(
 class Session {
   driver: AgentDriver | null = null;
   busy = false;
+  /** Set while the agent waits for a typed reply mid-turn. */
+  awaitingID: string | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
   private pushTimer: NodeJS.Timeout | null = null;
 
@@ -81,6 +101,11 @@ class Session {
 
   private touch(): void {
     this.record.updated = nowApple();
+    // Keep this device's claim on the chat while it works.
+    if (this.busy && (this.record.activeUntil ?? 0) - nowApple() < 600) {
+      this.record.activeUntil = nowApple() + 900;
+      this.schedulePush();
+    }
     this.store.changed(this);
     if (!this.saveTimer) {
       this.saveTimer = setTimeout(() => {
@@ -140,6 +165,9 @@ class Session {
           this.add("approval", event.title, { id: event.id, detail: event.detail, status: "pending" });
         }
         break;
+      case "awaitingInput":
+        this.awaitingID = event.id;
+        break;
       case "note":
         this.add("note", event.text);
         break;
@@ -158,6 +186,7 @@ class Session {
 
   private finishTurn(): void {
     this.busy = false;
+    this.awaitingID = null;
     delete this.record.activeDevice;
     delete this.record.activeUntil;
     for (const item of this.record.items) {
@@ -167,10 +196,43 @@ class Session {
     this.touch();
     this.store.writeLocal(this.record);
     this.store.push(this.record);
-    this.store.file(this.record).catch((error) => console.error("couldn't file the chat:", error));
+    this.store.fileNow(this.record);
+    this.syncFiles();
+  }
+
+  /** Send the agent's changes to the project's files on the server. */
+  private syncFiles(): void {
+    if (!this.store.options.gitWorkspaces || !this.record.projectSlug || !this.record.cwd) return;
+    const title = oneLine(this.record.title, 60);
+    sync(this.record.cwd, `${agentByID(this.record.agentID)?.name ?? "Agent"}: ${title}\n\nFrom the Wolf Leader chat "${title}" on ${this.store.config.deviceName}.`)
+      .then((note) => {
+        if (note) {
+          this.add("note", note);
+          this.touch();
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** A typed reply to the question the agent is waiting on. */
+  reply(itemID: string | null, text: string): void {
+    const id = itemID ?? this.awaitingID;
+    if (!id || !text.trim()) return;
+    this.awaitingID = null;
+    this.add("user", text.trim());
+    this.driver?.answerPrompt?.(id, text.trim());
+    this.touch();
+  }
+
+  rename(title: string): void {
+    if (!title.trim()) return;
+    this.record.title = title.trim().slice(0, 120);
+    this.touch();
+    this.schedulePush();
   }
 
   send(text: string, attachments: string[] = []): void {
+    if (this.awaitingID && text.trim()) return this.reply(null, text);
     if (this.busy) throw new Error("This chat is still working.");
     const other = this.record.activeDevice;
     if (other && other !== this.store.config.deviceName && (this.record.activeUntil ?? 0) > nowApple()) {
@@ -188,7 +250,7 @@ class Session {
     if (this.record.title === "New chat") this.record.title = oneLine(text || shown, 60);
     this.busy = true;
     this.record.activeDevice = this.store.config.deviceName;
-    this.record.activeUntil = nowApple() + 600;
+    this.record.activeUntil = nowApple() + 900;
     this.touch();
     this.schedulePush();
     this.run(text, attachments, earlier).catch((error) => {
@@ -198,6 +260,13 @@ class Session {
   }
 
   private async run(text: string, attachments: string[], earlier: ChatItem[]): Promise<void> {
+    if (this.store.options.gitWorkspaces && this.record.projectSlug) {
+      const note = await prepare(this.store.hub, this.record.projectSlug, this.record.cwd || this.store.folderFor(this.record));
+      if (note) {
+        this.add("note", note);
+        this.touch();
+      }
+    }
     if (!this.driver) await this.connect();
     const parts: string[] = [];
     if (!this.record.contextSent || this.record.needsHandoff) {
@@ -318,13 +387,18 @@ export class Store {
   records = new Map<string, ChatRecord>();
   private sessions = new Map<string, Session>();
   private since: string | null = null;
+  private saves = new Map<string, SaveState>();
+  private synced = false;
   onChat: (snapshot: { record: ChatRecord; busy: boolean }) => void = () => {};
   onList: () => void = () => {};
 
-  constructor(public dir: string) {
+  constructor(public dir: string, public options: StoreOptions = {}) {
     fs.mkdirSync(path.join(dir, "chats"), { recursive: true });
     this.config = this.readConfig();
-    this.hub = new Hub(this.config.hubURL);
+    if (options.hubURL) this.config.hubURL = options.hubURL.replace(/\/+$/, "");
+    if (options.deviceName && !this.config.deviceName) this.config.deviceName = options.deviceName;
+    this.hub = new Hub(this.config.hubURL, options.mcpURL ?? null);
+    this.loadKeys();
     for (const file of fs.readdirSync(path.join(dir, "chats"))) {
       if (!file.endsWith(".json")) continue;
       try {
@@ -347,7 +421,7 @@ export class Store {
     } catch {}
     return {
       hubURL: saved.hubURL || Store.setupHubURL() || "http://127.0.0.1:6971",
-      deviceName: saved.deviceName || os.hostname().split(".")[0] || "this computer",
+      deviceName: saved.deviceName || this.options.deviceName || os.hostname().split(".")[0] || "this computer",
       person: saved.person,
       agentID: saved.agentID || "claude",
       theme: saved.theme,
@@ -371,7 +445,7 @@ export class Store {
     this.config.hubURL = this.config.hubURL.trim().replace(/\/+$/, "");
     fs.writeFileSync(this.configFile(), JSON.stringify(this.config, null, 2));
     if (hubChanged) {
-      this.hub = new Hub(this.config.hubURL);
+      this.hub = new Hub(this.config.hubURL, this.options.mcpURL ?? null);
       this.since = null;
       this.refresh().catch(() => {});
     }
@@ -447,6 +521,91 @@ export class Store {
 
   // ---- the hub
   /** Bring in the rules and every chat changed on other devices since the last pull. */
+  rescan(): void {
+    this.agents = scanAgents();
+  }
+
+  saveState(id: string): SaveState {
+    return this.saves.get(id) ?? { state: "idle" };
+  }
+
+  /** File the chat now, and show how that went on the chat. */
+  fileNow(record: ChatRecord): void {
+    this.saves.set(record.id, { state: "saving" });
+    this.onList();
+    this.file(record)
+      .then(() => this.saves.set(record.id, { state: "saved", at: Date.now() }))
+      .catch((error) => {
+        console.error("couldn't file the chat:", error);
+        this.saves.set(record.id, { state: "failed", error: String(error?.message ?? error) });
+      })
+      .finally(() => {
+        const session = this.sessions.get(record.id);
+        if (session) this.onChat({ record: session.record, busy: session.busy });
+        this.onList();
+      });
+  }
+
+  // ---- API keys for the tools (a server has no keychain); kept next to the chats, owner-only.
+  private keysFile(): string {
+    return path.join(this.dir, "keys.json");
+  }
+
+  private loadKeys(): void {
+    try {
+      const keys = JSON.parse(fs.readFileSync(this.keysFile(), "utf8"));
+      for (const [name, value] of Object.entries(keys)) if (KEY_NAMES.includes(name) && typeof value === "string" && value) process.env[name] = value;
+    } catch {}
+  }
+
+  apiKeys(): { name: string; set: boolean; label: string }[] {
+    return KEY_NAMES.map((name) => ({ name, set: !!process.env[name], label: KEY_LABELS[name] }));
+  }
+
+  setApiKey(name: string, value: string): any {
+    if (!KEY_NAMES.includes(name)) throw new Error("Not a key Wolf Leader keeps.");
+    let keys: Record<string, string> = {};
+    try {
+      keys = JSON.parse(fs.readFileSync(this.keysFile(), "utf8"));
+    } catch {}
+    if (value.trim()) keys[name] = value.trim();
+    else delete keys[name];
+    fs.writeFileSync(this.keysFile(), JSON.stringify(keys, null, 2), { mode: 0o600 });
+    if (value.trim()) process.env[name] = value.trim();
+    else delete process.env[name];
+    // Running agents keep the old environment; the next one starts with this.
+    return this.apiKeys();
+  }
+
+  /** Continue a chat saved from another AI tool: a new Wolf Leader chat handed that conversation. */
+  async importHubChat(hubChatID: string | number, agentID: string): Promise<string> {
+    const chat = await this.hub.get(`/api/chats/${hubChatID}?include_messages=true`, 60_000);
+    const messages: any[] = chat?.messages ?? [];
+    const project = chat?.project_id ? (await this.hub.tryGet(`/api/projects/${chat.project_id}`)) : null;
+    const session = this.create({ agentID, project: project?.id ? { id: project.id, name: project.name, slug: project.slug || String(project.id) } : undefined });
+    const record = session.record;
+    record.title = oneLine(chat?.title || "Imported chat", 60);
+    for (const m of messages) {
+      const text = String(m.content ?? "").trim();
+      if (!text) continue;
+      record.items.push({ id: uuid(), kind: m.role === "user" ? "user" : "agent", text, detail: "", output: "", at: nowApple() });
+    }
+    record.items.push({ id: uuid(), kind: "note", text: `Brought in from ${chat?.source || chat?.ide || "another AI tool"}. Your next message hands this conversation to ${agentByID(agentID)?.name ?? agentID}.`, detail: "", output: "", at: nowApple() });
+    record.needsHandoff = true;
+    this.writeLocal(record);
+    await this.push(record);
+    this.onList();
+    return record.id;
+  }
+
+  /** Chats opened but never used go away, here and on the hub. */
+  pruneEmpty(): void {
+    const day = 86_400;
+    for (const record of [...this.records.values()]) {
+      if (!record.items.some((i) => i.kind === "user") && nowApple() - record.created > day && !this.isRunning(record.id)) this.remove(record.id);
+    }
+  }
+
   async refresh(): Promise<void> {
     this.agents = scanAgents();
     const rules = await this.hub.tryGet("/api/chat-rules");
@@ -488,6 +647,12 @@ export class Store {
       if (session) this.onChat({ record: remote, busy: false });
     }
     if (typeof data.now === "string") this.since = data.now;
+    // The first time: send up the chats only this device has.
+    if (!this.synced) {
+      this.synced = true;
+      const remote = new Set((data.chats as any[]).map((r) => r.id));
+      for (const record of this.records.values()) if (!remote.has(record.id)) this.push(record).catch(() => {});
+    }
   }
 
   async push(record: ChatRecord): Promise<void> {
@@ -554,7 +719,7 @@ export class Store {
       hub.tryGet(`/api/shared-context${pid !== undefined ? `?exclude=${pid}` : ""}`),
       key ? hub.tryGet(`/api/projects/${encodeURIComponent(key)}/agent-brief`, 60_000) : null,
       pid !== undefined ? hub.tryGet(`/api/memories?project_id=${pid}&limit=200`) : null,
-      pid !== undefined ? hub.tryGet(`/api/projects/${pid}/chats?limit=12`) : null,
+      pid !== undefined ? hub.tryGet(`/api/projects/${pid}/chats?limit=14`) : null,
     ]);
     const sections: string[] = [];
     if (typeof about === "string" && about.trim()) sections.push(`<about_you person="${who}">\n${clip(about.trim(), 3000)}\n</about_you>`);
@@ -573,7 +738,7 @@ export class Store {
         .sort((a, b) => (MEMORY_ORDER.indexOf(a.type) + 100) % 100 - (MEMORY_ORDER.indexOf(b.type) + 100) % 100)
         .slice(0, 25);
       if (picked.length) parts.push("Key memories:\n" + picked.map((m) => `- ${m.type}: ${oneLine(m.content, 400)}`).join("\n"));
-      const chats: any[] = (Array.isArray(ledger) ? ledger : ledger?.chats ?? []).filter((c: any) => c.session_id !== `wolf-chat-${record.id}`).slice(0, 10);
+      const chats: any[] = (Array.isArray(ledger) ? ledger : ledger?.active ?? ledger?.chats ?? []).filter((c: any) => c.session_id !== `wolf-chat-${record.id}`).slice(0, 10);
       if (chats.length) {
         parts.push("Project ledger (recent chats in this project, newest first, from every assistant and device):\n" +
           chats.map((c) => `- ${String(c.occurred_at ?? c.updated_at ?? "").slice(0, 10)} ${oneLine(c.title, 80)}: ${oneLine(c.content ?? c.summary ?? "", 300)}`).join("\n"));
@@ -608,11 +773,25 @@ export class Store {
 
   /** The conversation so far, for an agent that is picking a chat up (another device or another AI). */
   static handoff(items: ChatItem[], agentName: string): string | null {
-    const lines = items
-      .filter((i) => (i.kind === "user" || i.kind === "agent") && i.text.trim())
-      .map((i) => `${i.kind === "user" ? "User" : "Assistant"}: ${i.text.slice(0, 4000)}`);
-    if (!lines.length) return null;
-    const cut = lines.length > 40;
-    return `<wolf_leader_conversation_so_far>\nYou (${agentName}) are picking up a conversation that was already going in Wolf Leader, maybe on another device or with another assistant. Here it is${cut ? ", newest part" : ""}. Carry on from where it left off: don't repeat what was said, and treat the steps as already done.\n\n${lines.slice(-40).join("\n\n")}\n</wolf_leader_conversation_so_far>`;
+    // Newest first until the budget is spent, then back in order.
+    const picked: string[] = [];
+    let total = 0;
+    let cut = false;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      const line = item.kind === "user" ? `User: ${item.text.slice(0, 4000)}`
+        : item.kind === "agent" ? `Assistant: ${item.text.slice(0, 4000)}`
+        : item.kind === "tool" ? `(step ${item.status === "failed" ? "failed" : "done"}: ${oneLine(item.text, 160)})`
+        : null;
+      if (!line || !item.text.trim()) continue;
+      if (total + line.length > 24_000) {
+        cut = true;
+        break;
+      }
+      total += line.length;
+      picked.unshift(line);
+    }
+    if (!picked.length) return null;
+    return `<wolf_leader_conversation_so_far>\nYou (${agentName}) are picking up a conversation that was already going in Wolf Leader, maybe on another device or with another assistant. Here it is${cut ? ", newest part" : ""}. Carry on from where it left off: don't repeat what was said, and treat the steps as already done.\n\n${picked.join("\n\n")}\n</wolf_leader_conversation_so_far>`;
   }
 }

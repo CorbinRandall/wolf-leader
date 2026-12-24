@@ -1,7 +1,7 @@
 // Changing a project: its name and stage, its North Star, the path (milestones and goals),
 // and what the journal knows.
 import { useState } from "react";
-import { call, Group, whenISO } from "./kit";
+import { call, copy, Group, hub, Sheet, whenISO } from "./kit";
 
 type Reload = () => Promise<void> | void;
 const put = (path: string, body: any) => call("hub.request", "PUT", path, body);
@@ -9,7 +9,9 @@ const post = (path: string, body: any) => call("hub.request", "POST", path, body
 const del = (path: string) => call("hub.request", "DELETE", path);
 
 /** The ⋯ menu on a project's header: details, stage, owner, sharing, delete. */
-export function ProjectMenu({ project, columns, owners, reload, onDeleted }: { project: any; columns: any[]; owners: string[]; reload: Reload; onDeleted: () => void }) {
+export function ProjectMenu({ project, columns, owners, reload, onDeleted, onBuild }: { project: any; columns: any[]; owners: string[]; reload: Reload; onDeleted: () => void; onBuild?: () => void }) {
+  const [note, setNote] = useState("");
+  const say = (t: string) => { setNote(t); setTimeout(() => setNote(""), 3000); };
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [name, setName] = useState(project.name);
@@ -25,7 +27,7 @@ export function ProjectMenu({ project, columns, owners, reload, onDeleted }: { p
   };
   const save = async () => {
     await put(`/api/projects/${project.id}`, { name: name.trim() || project.name, description });
-    await put(`/api/projects/${project.id}`, { tags: topics.split(",").map((t) => t.trim()).filter(Boolean) }).catch(() => {});
+    await put(`/api/projects/${project.id}`, { tags: topics.split(",").map((t: string) => t.trim()).filter(Boolean) }).catch(() => {});
     setEditing(false);
     await reload();
   };
@@ -47,14 +49,24 @@ export function ProjectMenu({ project, columns, owners, reload, onDeleted }: { p
         if (v === "shared") change({ metadata: { shared: !meta.shared } });
         if (v === "everyone") change({ metadata: { everyone: !meta.everyone } });
         if (v === "delete") setDeleting(true);
+        if (v === "build") onBuild?.();
+        if (v === "distill") { say("Refreshing the brief…"); call("hub.request", "POST", `/api/projects/${project.id}/distill`, {}).then(() => { say("Brief refreshed."); reload(); }).catch(() => say("Couldn't refresh the brief.")); }
+        if (v === "prompt" || v === "brief") hub.get(`/api/projects/${project.slug || project.id}/agent-brief`).then((b) => { copy(v === "prompt" ? (b?.agent_prompt || b?.pickup_prompt || "") : (b?.brief_md || b?.project_md || "")); say(v === "prompt" ? "Start prompt copied." : "Full brief copied."); }).catch(() => {});
+        e.target.value = "";
       }}>
         <option value="">⋯</option>
+        {onBuild ? <option value="build">Start a build…</option> : null}
+        <option value="distill">Refresh the brief</option>
+        <option value="prompt">Copy the start prompt</option>
+        <option value="brief">Copy the full brief</option>
         <option value="edit">Edit name, description and topics…</option>
         <option value="shared">{meta.shared ? "✓ " : ""}Share with every project</option>
         <option value="everyone">{meta.everyone ? "✓ " : ""}Let everyone on this hub see it</option>
         <option value="delete">Delete project…</option>
       </select>
       {meta.shared ? <span className="tag" title="Every chat, in any project, gets this project's notes and memories">Shared with every project</span> : null}
+      {meta.everyone ? <span className="tag soft" title="Everyone on this hub can see it">Everyone</span> : null}
+      {note ? <span className="tag good">{note}</span> : null}
       {editing ? (
         <div className="sheet" onClick={() => setEditing(false)}>
           <div className="sheet-body form" onClick={(e) => e.stopPropagation()}>
@@ -89,7 +101,7 @@ export function NorthStarCard({ projectID, star, suggestion, reload }: { project
   const [body, setBody] = useState("");
   const [why, setWhy] = useState("");
   const [history, setHistory] = useState(false);
-  const versions: any[] = star?.versions ?? star?.history ?? [];
+  const versions: any[] = (star?.versions ?? star?.history ?? []).filter((v: any) => v.id !== current?.id);
   const save = async () => {
     if (!body.trim()) return;
     await put(`/api/projects/${projectID}/north-star`, { body: body.trim(), why: why.trim() });
@@ -107,19 +119,23 @@ export function NorthStarCard({ projectID, star, suggestion, reload }: { project
         <div className="form">
           <textarea className="field area" rows={4} autoFocus value={body} onChange={(e) => setBody(e.target.value)} placeholder="Where is this heading? A sentence or two." />
           {current?.body ? <input className="field" value={why} onChange={(e) => setWhy(e.target.value)} placeholder="Why it changed (optional)" /> : null}
-          <div className="row end"><button className="btn" onClick={() => setEditing(false)}>Cancel</button><button className="btn primary" disabled={!body.trim()} onClick={save}>Save</button></div>
+          <div className="row end">
+            {suggestion && body !== suggestion ? <button className="btn" onClick={() => setBody(suggestion)}>Start from the description</button> : null}
+            {current?.body ? <button className="btn" onClick={async () => { await put(`/api/projects/${projectID}/north-star`, { body: "", why: "Cleared" }).catch(() => {}); setEditing(false); await reload(); }}>Clear it</button> : null}
+            <span className="grow" />
+            <button className="btn" onClick={() => setEditing(false)}>Cancel</button><button className="btn primary" disabled={!body.trim()} onClick={save}>Save</button></div>
         </div>
       ) : (
         <>
           <p className={current?.body ? "stands" : "sub"}>{current?.body || "Where is this heading? A sentence or two."}</p>
           {current?.created_at ? (
             <p className="sub">Since {whenISO(current.created_at)}
-              {versions.length > 1 ? <> · <span className="link" onClick={() => setHistory(!history)}>Changed {versions.length - 1} time{versions.length === 2 ? "" : "s"}</span></> : null}
+              {versions.length ? <> · <span className="link" onClick={() => setHistory(!history)}>Changed {versions.length} time{versions.length === 1 ? "" : "s"}</span></> : null}
               {current.why ? <> · Why it changed: {current.why}</> : null}
             </p>
           ) : null}
-          {history ? versions.filter((v) => v.id !== current?.id).map((v) => (
-            <div className="row line" key={v.id}><div className="grow min0"><p className="sub">{whenISO(v.created_at)}</p><p>{v.body}</p></div>
+          {history ? versions.map((v) => (
+            <div className="row line" key={v.id}><div className="grow min0"><p className="sub">{whenISO(v.created_at)}{v.why ? ` · ${v.why}` : ""}</p><p className="struck">{v.body}</p></div>
               <button className="btn" onClick={async () => { await del(`/api/north-star-versions/${v.id}`).catch(() => {}); await reload(); }}>Remove</button></div>
           )) : null}
         </>
@@ -130,23 +146,35 @@ export function NorthStarCard({ projectID, star, suggestion, reload }: { project
 
 const PHASES: [string, string][] = [["now", "Now"], ["next", "Next"], ["later", "Later"]];
 const GOAL_STATUS: [string, string][] = [["proposed", "Proposed"], ["committed", "Committed"], ["verified", "Verified"]];
-const MILESTONE_STATUS: [string, string][] = [["not_started", "Not started"], ["in_progress", "In progress"], ["done", "Done"]];
+const MILESTONE_STATUS: [string, string][] = [["not_started", "Not started"], ["in_play", "In play"], ["done", "Done"]];
 
 function GoalRow({ goal, milestones, reload }: { goal: any; milestones: any[]; reload: Reload }) {
   const change = async (body: any) => { await put(`/api/goals/${goal.id}`, body).catch(() => {}); await reload(); };
+  const [proving, setProving] = useState(false);
+  const [proof, setProof] = useState("");
   return (
     <div className="row line">
-      <div className="grow min0"><b>{goal.title}</b>{goal.done_when ? <div className="sub">Done when: {goal.done_when}</div> : null}{goal.proof ? <div className="sub">Proof: {goal.proof}</div> : null}</div>
+      <div className="grow min0"><b className={goal.status === "verified" ? "done" : ""}>{goal.status === "verified" ? "✓ " : ""}{goal.title}</b>{goal.done_when ? <div className="sub">Done when: {goal.done_when}</div> : null}{goal.proof ? <div className="sub">Seen: {goal.proof}</div> : null}</div>
+      {proving ? (
+        <Sheet close={() => setProving(false)} form>
+          <h3>Mark “{goal.title}” verified</h3>
+          <label>What did you see that proves it?<textarea className="field area" rows={3} autoFocus value={proof} onChange={(e) => setProof(e.target.value)} placeholder={goal.done_when ? `Done when: ${goal.done_when}` : "For example: the page loads on the phone and the save shows up."} /></label>
+          <div className="row end"><button className="btn" onClick={() => setProving(false)}>Cancel</button>
+            <button className="btn primary" disabled={!proof.trim()} onClick={async () => { setProving(false); await change({ status: "verified", proof: proof.trim() }); }}>Mark verified</button></div>
+        </Sheet>
+      ) : null}
       <select className="pill" value={goal.phase ?? "now"} onChange={(e) => change({ phase: e.target.value })}>{PHASES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-      <select className="pill" value={goal.status ?? "proposed"} onChange={(e) => change({ status: e.target.value })}>{GOAL_STATUS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+      <select className="pill" value={goal.status ?? "proposed"} onChange={(e) => { if (e.target.value === "verified") { setProof(""); setProving(true); } else change({ status: e.target.value }); }}>{GOAL_STATUS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
       <select className="pill" value="" title="More" onChange={async (e) => {
         const v = e.target.value;
         if (v === "delete") { await del(`/api/goals/${goal.id}`).catch(() => {}); await reload(); }
+        else if (v === "reopen") change({ status: "committed", proof: "" });
         else if (v.startsWith("m:")) change({ milestone_id: Number(v.slice(2)) });
       }}>
         <option value="">⋯</option>
         {milestones.filter((m) => m.id !== goal.milestone_id).map((m) => <option key={m.id} value={`m:${m.id}`}>Move under: {m.title.slice(0, 40)}</option>)}
         {goal.milestone_id ? <option value="m:0">Take out of its milestone</option> : null}
+        {goal.status === "verified" ? <option value="reopen">Reopen</option> : null}
         <option value="delete">Delete goal</option>
       </select>
     </div>
@@ -191,9 +219,18 @@ export function PathCard({ projectID, progress, reload }: { projectID: number; p
             </select>
             <select className="pill" value="" title="More" onChange={async (e) => {
               if (e.target.value === "rename") setRenaming({ id: m.id, title: m.title });
+              if (e.target.value === "up" || e.target.value === "down") {
+                const ids = milestones.map((x) => x.id);
+                const j = i + (e.target.value === "up" ? -1 : 1);
+                [ids[i], ids[j]] = [ids[j], ids[i]];
+                await put(`/api/projects/${projectID}/milestones/order`, { ids }).catch(() => {});
+                await reload();
+              }
               if (e.target.value === "delete") { await del(`/api/milestones/${m.id}`).catch(() => {}); await reload(); }
             }}>
-              <option value="">⋯</option><option value="rename">Rename…</option><option value="delete">Delete milestone</option>
+              <option value="">⋯</option><option value="rename">Rename…</option>
+              {i > 0 ? <option value="up">Move up</option> : null}{i < milestones.length - 1 ? <option value="down">Move down</option> : null}
+              <option value="delete">Delete milestone</option>
             </select>
           </div>
           <div className="under">

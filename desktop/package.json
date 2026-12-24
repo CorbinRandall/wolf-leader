@@ -9,6 +9,7 @@
   "scripts": {
     "build": "node build.mjs",
     "start": "node build.mjs && electron .",
+    "serve": "node build.mjs && node dist/server.js",
     "shots": "node build.mjs && node shots.mjs",
     "dist:win": "node build.mjs && electron-builder --win nsis --x64 --publish never",
     "dist:mac": "node build.mjs && electron-builder --mac dmg --publish never",

@@ -2,81 +2,45 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { chatList, makeHandlers, snapshot, type Handlers } from "../core/handlers";
 import { Store } from "../core/store";
 
 let window: BrowserWindow | null = null;
 let store: Store;
+let handlers: Handlers;
 const pending = new Map<string, NodeJS.Timeout>();
 
 function send(channel: string, payload: any): void {
   if (window && !window.isDestroyed()) window.webContents.send(`wolf:${channel}`, payload);
 }
 
-function chatList() {
-  return [...store.records.values()]
-    .sort((a, b) => b.updated - a.updated)
-    .map((r) => ({
-      id: r.id, title: r.title, agentID: r.agentID, projectID: r.projectID ?? null, projectName: r.projectName ?? null,
-      updated: r.updated, messages: r.items.filter((i) => i.kind === "user").length,
-      running: store.isRunning(r.id),
-      needsYou: store.isRunning(r.id) && r.items.some((i) => i.kind === "approval" && i.status === "pending"),
-      device: r.agentDevice ?? null,
-    }));
-}
-
-async function state() {
+function desktopHandlers(): Handlers {
   return {
-    version: app.getVersion(), platform: process.platform,
-    config: { ...store.config, hubURL: store.config.hubURL, hubDisplay: store.hub.display },
-    agents: store.agents, rules: store.rules, hubOK: await store.hub.healthy(), chats: chatList(),
+    "files.pick": async () => {
+      const result = await dialog.showOpenDialog(window!, { properties: ["openFile", "multiSelections"] });
+      return result.canceled ? [] : result.filePaths;
+    },
+    /** Pasted or dropped pictures without a file of their own: saved next to the chats. */
+    "files.save": (name: string, base64: string) => {
+      const dir = path.join(store.dir, "attachments");
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.join(dir, `${Date.now()}-${path.basename(name || "pasted.png").replace(/[^\w.-]+/g, "_")}`);
+      fs.writeFileSync(target, Buffer.from(base64, "base64"));
+      return target;
+    },
+    "open.external": (url: string) => (/^https?:\/\//.test(url) ? shell.openExternal(url) : undefined),
+    "export.all": async () => {
+      const reply = await fetch(store.hub.url("/api/export.zip"), { signal: AbortSignal.timeout(600_000) });
+      if (!reply.ok) throw new Error("The hub couldn't make the export.");
+      const stamp = new Date().toISOString().slice(0, 10);
+      let target = path.join(app.getPath("downloads"), `wolf-leader-export-${stamp}.zip`);
+      for (let n = 2; fs.existsSync(target); n++) target = path.join(app.getPath("downloads"), `wolf-leader-export-${stamp} ${n}.zip`);
+      fs.writeFileSync(target, Buffer.from(await reply.arrayBuffer()));
+      shell.showItemInFolder(target);
+      return path.basename(target);
+    },
   };
 }
-
-const handlers: Record<string, (...args: any[]) => any> = {
-  state,
-  refresh: async () => {
-    await store.refresh();
-    return state();
-  },
-  "hub.get": (p: string) => store.hub.get(p, 60_000),
-  "hub.request": (method: string, p: string, body?: any) => store.hub.request(method, p, body, 60_000),
-  "config.set": (changes: any) => {
-    store.setConfig(changes);
-    return state();
-  },
-  "chat.get": (id: string) => {
-    const session = store.session(id);
-    return session ? { record: session.record, busy: session.busy } : null;
-  },
-  "chat.start": (fresh: any, text: string, files: string[] = []) => {
-    const session = store.create(fresh);
-    session.send(text, files);
-    send("list", chatList());
-    return session.record.id;
-  },
-  "chat.send": (id: string, text: string, files: string[] = []) => store.session(id)?.send(text, files),
-  "chat.answer": (id: string, item: string, allow: boolean, always = false) => store.session(id)?.answer(item, allow, always),
-  "chat.stop": (id: string) => store.session(id)?.interrupt(),
-  "chat.set": (id: string, changes: any) => store.session(id)?.set(changes),
-  "chat.switchAgent": (id: string, agentID: string) => store.session(id)?.switchAgent(agentID),
-  "chat.attach": (id: string, project: any) => store.session(id)?.attach(project),
-  "chat.remove": (id: string) => store.remove(id),
-  "files.pick": async () => {
-    const result = await dialog.showOpenDialog(window!, { properties: ["openFile", "multiSelections"] });
-    return result.canceled ? [] : result.filePaths;
-  },
-  "open.external": (url: string) => (/^https?:\/\//.test(url) ? shell.openExternal(url) : undefined),
-  "export.all": async () => {
-    const reply = await fetch(store.hub.url("/api/export.zip"), { signal: AbortSignal.timeout(600_000) });
-    if (!reply.ok) throw new Error("The hub couldn't make the export.");
-    const stamp = new Date().toISOString().slice(0, 10);
-    let target = path.join(app.getPath("downloads"), `wolf-leader-export-${stamp}.zip`);
-    for (let n = 2; fs.existsSync(target); n++) target = path.join(app.getPath("downloads"), `wolf-leader-export-${stamp} ${n}.zip`);
-    fs.writeFileSync(target, Buffer.from(await reply.arrayBuffer()));
-    shell.showItemInFolder(target);
-    return path.basename(target);
-  },
-};
 
 function createWindow(): void {
   window = new BrowserWindow({
@@ -131,18 +95,19 @@ async function takeShots(folder: string): Promise<void> {
 app.whenReady().then(async () => {
   nativeTheme.themeSource = "dark";
   store = new Store(process.env.WOLF_LEADER_HOME || path.join(app.getPath("userData"), "data"));
-  store.onChat = (snapshot) => {
+  handlers = { ...makeHandlers(store, { version: app.getVersion(), platform: process.platform, host: "desktop" }, send), ...desktopHandlers() };
+  store.onChat = (snap) => {
     // Streamed words arrive many times a second; pass them on in small batches.
-    const id = snapshot.record.id;
+    const id = snap.record.id;
     if (pending.has(id)) return;
     pending.set(id, setTimeout(() => {
       pending.delete(id);
-      const session = store.session(id);
-      if (session) send("chat", { record: session.record, busy: session.busy });
-      send("list", chatList());
+      const current = snapshot(store, id);
+      if (current) send("chat", current);
+      send("list", chatList(store));
     }, 80));
   };
-  store.onList = () => send("list", chatList());
+  store.onList = () => send("list", chatList(store));
   ipcMain.handle("wolf", async (_event, name: string, ...args: any[]) => {
     const handler = handlers[name];
     if (!handler) throw new Error(`Unknown request: ${name}`);
@@ -150,9 +115,9 @@ app.whenReady().then(async () => {
   });
   if (process.platform !== "darwin") Menu.setApplicationMenu(null);
   createWindow();
-  store.refresh().catch(() => {});
+  store.refresh().then(() => store.pruneEmpty()).catch(() => {});
   // Chats follow you: pick up what other devices changed.
-  setInterval(() => store.pull().then(() => send("list", chatList())).catch(() => {}), 20_000);
+  setInterval(() => store.pull().then(() => send("list", chatList(store))).catch(() => {}), 20_000);
   if (process.env.WOLF_SHOTS) takeShots(process.env.WOLF_SHOTS).catch((error) => { console.error(error); app.quit(); });
   app.on("activate", () => { if (!window) createWindow(); });
 });

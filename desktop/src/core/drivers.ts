@@ -19,6 +19,7 @@ export type AgentEvent =
   | { type: "toolStarted"; id: string; title: string; detail: string }
   | { type: "toolUpdated"; id: string; output?: string; status?: "done" | "failed" | "running" }
   | { type: "approval"; id: string; title: string; detail: string; mustAsk?: boolean }
+  | { type: "awaitingInput"; id: string }
   | { type: "note"; text: string }
   | { type: "turnFinished"; error?: string | null }
   | { type: "exited"; reason?: string | null };
@@ -44,6 +45,8 @@ export interface AgentDriver {
   send(text: string, attachments: string[]): Promise<void>;
   interrupt(): void;
   answer(approval: string, allow: boolean, always: boolean): void;
+  /** A text reply to a question the agent asked mid-turn (Claude's user_prompt). */
+  answerPrompt?(id: string, text: string): void;
   stop(): void;
 }
 
@@ -82,9 +85,15 @@ export class ClaudeDriver implements AgentDriver {
   private messageID = "";
   private streamed = new Set<string>();
   private approvals = new Map<string, any>();
+  private prompts = new Set<string>();
   private exitReported = false;
 
   constructor(private o: DriverOptions) {}
+
+  answerPrompt(id: string, text: string): void {
+    if (!this.prompts.delete(id)) return;
+    this.process?.send({ type: "control_response", response: { subtype: "success", request_id: id, response: { result: text } } });
+  }
 
   async start(): Promise<void> {
     const mode = { ask: "default", edits: "acceptEdits", auto: "bypassPermissions" }[this.o.mode];
@@ -195,6 +204,13 @@ export class ClaudeDriver implements AgentDriver {
         break;
       case "control_request": {
         const request = m.request ?? {};
+        if (request.subtype === "user_prompt") {
+          // Claude needs a typed reply from the person to carry on with this turn.
+          this.prompts.add(m.request_id);
+          emit({ type: "text", id: m.request_id, text: request.prompt ?? request.question ?? "Claude is waiting for your reply." });
+          emit({ type: "awaitingInput", id: m.request_id });
+          break;
+        }
         if (request.subtype !== "can_use_tool") {
           this.process?.send({ type: "control_response", response: { subtype: "error", request_id: m.request_id, error: "Not supported in Wolf Leader." } });
           break;
@@ -233,8 +249,10 @@ export class CodexDriver implements AgentDriver {
       // Wolf Leader's tools are always fine to use.
       args.push("-c", `mcp_servers.${HUB_SERVER}.url="${this.o.toolsURL}"`,
         "-c", `mcp_servers.${HUB_SERVER}.disabled_tools=[${list}]`,
-        "-c", `mcp_servers.${HUB_SERVER}.default_tools_approval_mode="approve"`,
-        "-c", "mcp_servers.ide-storage.enabled=false");
+        "-c", `mcp_servers.${HUB_SERVER}.default_tools_approval_mode="approve"`);
+      // The old name of the same server, if the person's Codex has it: off, so tools aren't doubled.
+      // Only when it is there; the flag alone makes a server with no transport, which Codex rejects.
+      if (CodexDriver.hasServer("ide-storage")) args.push("-c", "mcp_servers.ide-storage.enabled=false");
     }
     if (this.o.effort) args.push("-c", `model_reasoning_effort="${this.o.effort}"`);
     args.push(...this.o.args);
@@ -288,6 +306,15 @@ export class CodexDriver implements AgentDriver {
     const fallback = rows.find((r) => r?.isDefault)?.id ?? rows.find((r) => r?.isDefault)?.model ?? ids[0];
     this.o.emit({ type: "note", text: `Codex is set to ${configured}, which your account doesn't offer, so this chat uses ${fallback}.` });
     return fallback;
+  }
+
+  static hasServer(name: string): boolean {
+    try {
+      const text = fs.readFileSync(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
+      return new RegExp(`^\\[mcp_servers\\.["']?${name.replace(/[-]/g, "\\-")}["']?\\]`, "m").test(text);
+    } catch {
+      return false;
+    }
   }
 
   /** The top-level `model = "…"` in ~/.codex/config.toml (before any [section]). */
@@ -512,14 +539,23 @@ export class AcpDriver implements AgentDriver {
       case "agent_thought_chunk":
         if (text) emit({ type: "thinkingDelta", id: this.thoughtID, text });
         break;
-      case "tool_call":
+      case "tool_call": {
         this.textID = uuid();
         this.thoughtID = uuid();
-        emit({ type: "toolStarted", id: update.toolCallId ?? uuid(), title: update.title ?? "Tool", detail: describe(update.rawInput) });
+        const id = update.toolCallId ?? uuid();
+        emit({ type: "toolStarted", id, title: update.title ?? "Tool", detail: describe(update.rawInput) });
+        const status = ({ completed: "done", failed: "failed" } as any)[update.status];
+        if (status) emit({ type: "toolUpdated", id, status });
         break;
+      }
+      case "plan": {
+        const entries: any[] = update.entries ?? [];
+        if (entries.length) emit({ type: "note", text: "Plan: " + entries.map((e) => `${e.status === "completed" ? "✓" : "•"} ${oneLine(e.content, 80)}`).join("  ") });
+        break;
+      }
       case "tool_call_update": {
         const status = ({ completed: "done", failed: "failed", pending: "running", in_progress: "running" } as any)[update.status];
-        const output = (update.content ?? []).map((c: any) => (c?.content?.type === "text" ? c.content.text : "")).filter(Boolean).join("\n");
+        const output = (update.content ?? []).map((c: any) => (c?.content?.type === "text" ? c.content.text : typeof c?.newText === "string" ? c.newText : "")).filter(Boolean).join("\n");
         emit({ type: "toolUpdated", id: update.toolCallId ?? "", output: output || describe(update.rawOutput) || undefined, status });
         break;
       }
